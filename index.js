@@ -365,7 +365,13 @@ async function loadReferenceIcons() {
 
 // Once any bot finds the button, the others reuse its position (all bots
 // load the same game, so the toolbar is laid out identically).
-let chatButtonCache = null;
+// You can also give the position yourself with CHAT_BUTTON_XY="x,y" (pixels
+// in the 1280x800 game window) - free, and needs no API key.
+function parseXY(v) {
+  const m = /^\s*(\d{1,4})\s*,\s*(\d{1,4})\s*$/.exec(v || "");
+  return m ? { x: Number(m[1]), y: Number(m[2]) } : null;
+}
+let chatButtonCache = parseXY(process.env.CHAT_BUTTON_XY);
 
 // Asks Claude to find the reference chat icon in the top strip of the screen.
 // The guess is only accepted if it's inside that strip and not at the very
@@ -504,13 +510,4 @@ async function sendChat(page, message, chat, botLabel) {
   }
 }
 
-function pickChatMessage(recent) {
-  const pool = CHAT_MESSAGES.filter((m) => !recent.includes(m));
-  const choices = pool.length > 0 ? pool : CHAT_MESSAGES;
-  const msg = choices[Math.floor(Math.random() * choices.length)];
-  recent.push(msg);
-  if (recent.length > 4) recent.shift();
-  return msg.slice(0, 80);
-}
-
-let 
+funct
