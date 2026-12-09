@@ -22,22 +22,29 @@ on:
         required: false
         default: "1"
         type: string
+      chat_enabled:
+        description: "Let the bots type chat messages (true/false)"
+        required: false
+        default: "true"
+        type: string
+      chat_interval_seconds:
+        description: "Roughly how often each bot chats (seconds)"
+        required: false
+        default: "45"
+        type: string
       job_timeout_minutes:
-        description: "Max minutes before the whole run is force-cancelled (set comfortably above observe_minutes)"
+        description: "Max minutes before the whole run is force-cancelled (set to observe_minutes + ~15)"
         required: false
         default: "30"
         type: string
 
+permissions:
+  contents: read
+
 jobs:
   playtest:
     runs-on: ubuntu-latest
-    # Plain fromJSON passthrough - no arithmetic here. GitHub's validation
-    # for job-level timeout-minutes appears not to support expressions with
-    # math (e.g. "+ 15") even though a bare fromJSON(...) works fine - using
-    # arithmetic here previously broke the whole workflow file (every run
-    # failed instantly with 0 jobs, before any job could even start).
-    # Rule of thumb: set this to observe_minutes + ~15 minutes buffer
-    # yourself when triggering a run.
+    # Plain fromJSON passthrough - GitHub rejects arithmetic here.
     timeout-minutes: ${{ fromJSON(inputs.job_timeout_minutes) }}
     steps:
       - name: Checkout
@@ -49,7 +56,7 @@ jobs:
           node-version: "20"
 
       - name: Install dependencies
-        run: npm install
+        run: npm ci || npm install
 
       - name: Install Chromium
         run: npx playwright install --with-deps chromium
@@ -60,19 +67,20 @@ jobs:
           OBSERVE_MINUTES: ${{ inputs.observe_minutes }}
           SCREENSHOT_INTERVAL_SECONDS: ${{ inputs.screenshot_interval_seconds }}
           BOT_COUNT: ${{ inputs.bot_count }}
+          CHAT_ENABLED: ${{ inputs.chat_enabled }}
+          CHAT_INTERVAL_SECONDS: ${{ inputs.chat_interval_seconds }}
           GAME_URL: ${{ inputs.game_url }}
-        # The link is passed through an environment variable instead of being
-        # pasted into the command, so a crafted link can never run as shell code.
+        # Passed via env var so a crafted link can never run as shell code.
         run: node index.js "$GAME_URL"
 
       - name: Post report to job summary
         if: always()
         run: |
-          REPORT_FILE=$(find runs -name "report.md" | head -n 1)
-          if [ -f "$REPORT_FILE" ]; then
+          REPORT_FILE=$(find runs -name "report.md" 2>/dev/null | head -n 1)
+          if [ -n "$REPORT_FILE" ] && [ -f "$REPORT_FILE" ]; then
             cat "$REPORT_FILE" >> "$GITHUB_STEP_SUMMARY"
           else
-            echo "No report.md found — check the uploaded artifact for screenshots/logs." >> "$GITHUB_STEP_SUMMARY"
+            echo "No report.md found - check the uploaded artifact for screenshots/logs." >> "$GITHUB_STEP_SUMMARY"
           fi
 
       - name: Upload run artifacts
