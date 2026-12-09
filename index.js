@@ -288,13 +288,12 @@ const CHAT_INPUT_SELECTORS = [
   'textarea[placeholder*="typing" i]',
   'input[placeholder*="chat" i]',
   'textarea[placeholder*="chat" i]',
-  'input[placeholder*="message" i]',
-  'textarea[placeholder*="message" i]',
-  'input[placeholder*="say" i]',
   'input[aria-label*="chat" i]',
   'textarea[aria-label*="chat" i]',
   '[contenteditable="true"][aria-label*="chat" i]',
-  '[contenteditable="true"]',
+  // Deliberately NOT matching loose placeholders like "message" or "say", or
+  // bare contenteditable: those could be a friend/DM box or a name field, and
+  // the bot must never type into (or send to) real players' private channels.
 ];
 
 async function findChatInput(page) {
@@ -316,9 +315,7 @@ async function findChatInput(page) {
 const CHAT_BUTTON_SELECTORS = [
   'button[aria-label*="chat" i]',
   '[role="button"][aria-label*="chat" i]',
-  '[aria-label*="chat" i]',
   'button[title*="chat" i]',
-  '[title*="chat" i]',
   'img[alt*="chat" i]',
 ];
 
@@ -461,9 +458,9 @@ async function sendChat(page, message, chat, botLabel) {
     // The button toggles the panel, so only ever click it ONCE per bot -
     // a second click could close the panel we just opened.
     if (!input && !chat.panelClickTried) {
-      chat.panelClickTried = true;
       const opened = await openChatPanel(page, botLabel);
       if (opened.clicked) {
+        chat.panelClickTried = true; // a failed locate (e.g. game still loading) can retry next round
         input = await findChatInput(page);
         // Only remember the position once it demonstrably opened the chat box.
         if (input && opened.point) chatButtonCache = opened.point;
@@ -513,10 +510,7 @@ function pickChatMessage(recent) {
   const msg = choices[Math.floor(Math.random() * choices.length)];
   recent.push(msg);
   if (recent.length > 4) recent.shift();
-  return msg.slice(0, 100);
+  return msg.slice(0, 80);
 }
 
-let sharedClient = null;
-function getClient() {
-  if (!sharedClient) {
-    sharedClient = new Anthropic({ apiKey: AN
+let 
