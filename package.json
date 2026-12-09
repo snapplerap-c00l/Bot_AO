@@ -1,9 +1,12 @@
 {
   "name": "allout-playtester-bot",
-  "version": "1.0.0",
-  "description": "Joins an allout.game link, observes the game, and writes a bug/improvement report using Claude.",
+  "version": "1.1.0",
+  "description": "Joins an allout.game link, observes the game (and chats), and writes a bug/improvement report using Claude.",
   "type": "module",
   "main": "index.js",
+  "engines": {
+    "node": ">=18"
+  },
   "scripts": {
     "start": "node index.js"
   },
