@@ -27,6 +27,16 @@ on:
         required: false
         default: "true"
         type: string
+      chat_mode:
+        description: "Chat style: feedback (AI-written feedback from what the bot sees) or preset (generic lines)"
+        required: false
+        default: "feedback"
+        type: string
+      chat_button_xy:
+        description: "Optional: chat button position as x,y in the 1280x800 window (e.g. 840,45). Free alternative to AI icon-finding"
+        required: false
+        default: ""
+        type: string
       chat_interval_seconds:
         description: "Roughly how often each bot chats (seconds)"
         required: false
@@ -68,6 +78,8 @@ jobs:
           SCREENSHOT_INTERVAL_SECONDS: ${{ inputs.screenshot_interval_seconds }}
           BOT_COUNT: ${{ inputs.bot_count }}
           CHAT_ENABLED: ${{ inputs.chat_enabled }}
+          CHAT_MODE: ${{ inputs.chat_mode }}
+          CHAT_BUTTON_XY: ${{ inputs.chat_button_xy }}
           CHAT_INTERVAL_SECONDS: ${{ inputs.chat_interval_seconds }}
           GAME_URL: ${{ inputs.game_url }}
         # Passed via env var so a crafted link can never run as shell code.
