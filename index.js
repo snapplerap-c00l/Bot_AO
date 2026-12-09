@@ -6,23 +6,73 @@ import path from "node:path";
 
 // ---------- config ----------
 const GAME_URL = process.argv[2];
-const OBSERVE_MINUTES = Number(process.env.OBSERVE_MINUTES || 5);
-const SCREENSHOT_INTERVAL_SECONDS = Number(
-  process.env.SCREENSHOT_INTERVAL_SECONDS || 20
-);
-const ANTHROPIC_API_KEY = process.env.ANTHROPIC_API_KEY;
-const MODEL = "claude-sonnet-5";
-const BOT_COUNT = Math.max(1, Math.min(10, Number(process.env.BOT_COUNT || 1)));
-// Capped at 10 - each bot is its own full browser instance, and GitHub's
-// free runners only have 2 CPU cores / 7GB RAM, so too many at once will
-// just make every bot slower/flakier rather than actually help.
 
-// How many screenshots (max) from each bot get sent to Claude for the
-// report - keeps the request size sane when there are many bots.
+// Reads a numeric env var, falling back (instead of producing NaN) when it's
+// missing/invalid, and clamping it to a sane range.
+const numEnv = (name, fallback, min, max) => {
+  const n = Number(process.env[name]);
+  return Number.isFinite(n) && n >= min ? Math.min(n, max) : fallback;
+};
+const boolEnv = (name, fallback) => {
+  const v = process.env[name];
+  if (v === undefined || v === "") return fallback;
+  return !["false", "0", "no", "off"].includes(v.toLowerCase());
+};
+
+const OBSERVE_MINUTES = numEnv("OBSERVE_MINUTES", 5, 0.5, 60);
+const SCREENSHOT_INTERVAL_SECONDS = numEnv("SCREENSHOT_INTERVAL_SECONDS", 20, 5, 600);
+// Capped at 10 - bots share one browser process (separate contexts), and
+// GitHub's free runners only have 2 CPU cores / 7GB RAM.
+const BOT_COUNT = Math.floor(numEnv("BOT_COUNT", 1, 1, 10));
+const ANTHROPIC_API_KEY = process.env.ANTHROPIC_API_KEY;
+const MODEL = process.env.CLAUDE_MODEL || "claude-sonnet-5-5";
+
+// Chat: bots periodically type a short message into the game's chat.
+const CHAT_ENABLED = boolEnv("CHAT_ENABLED", true);
+const CHAT_INTERVAL_SECONDS = numEnv("CHAT_INTERVAL_SECONDS", 45, 10, 600);
+// Every message is prefixed so other players/devs can tell it's a test bot.
+// Set CHAT_PREFIX="" to turn the prefix off (only do that on your own games).
+const CHAT_PREFIX = process.env.CHAT_PREFIX ?? "[playtest bot]";
+const DEFAULT_CHAT_MESSAGES = [
+  "hey everyone",
+  "gg",
+  "this map looks cool",
+  "anyone here?",
+  "nice game so far",
+  "testing chat, hi!",
+  "how do I get more points?",
+  "is anyone else seeing lag?",
+  "good luck all",
+  "that was fun",
+  "what's the goal here?",
+  "love the art style",
+];
+const CHAT_MESSAGES = process.env.CHAT_MESSAGES
+  ? process.env.CHAT_MESSAGES.split("|").map((s) => s.trim()).filter(Boolean)
+  : DEFAULT_CHAT_MESSAGES;
+
+// How many regular screenshots (max) from each bot get sent to Claude.
 const MAX_SCREENSHOTS_PER_BOT_FOR_REPORT = 4;
+// Extra "right after sending chat" screenshots (max) per bot sent to Claude.
+const MAX_CHAT_SCREENSHOTS_PER_BOT_FOR_REPORT = 2;
 
 if (!GAME_URL) {
   console.error("Usage: node index.js <allout.game link>");
+  process.exit(1);
+}
+
+let parsedUrl;
+try {
+  parsedUrl = new URL(GAME_URL);
+} catch {
+  console.error("Invalid URL.");
+  process.exit(1);
+}
+if (
+  parsedUrl.protocol !== "https:" ||
+  !(parsedUrl.hostname === "allout.game" || parsedUrl.hostname.endsWith(".allout.game"))
+) {
+  console.error("Only https://allout.game links are allowed.");
   process.exit(1);
 }
 
@@ -38,11 +88,20 @@ async function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+// Picks `max` items spread evenly across the array (always includes first
+// and last), so the report covers the whole run instead of just the start.
+function sampleEvenly(items, max) {
+  if (items.length <= max) return items;
+  if (max <= 1) return [items[0]];
+  return Array.from({ length: max }, (_, i) =>
+    items[Math.round((i * (items.length - 1)) / (max - 1))]
+  );
+}
+
 // Clicks the first visible element containing this text, regardless of
 // whether it's an actual <button> tag or a styled <div>/<span> acting like
 // one (common in canvas-overlay game UIs). Tries the more precise
-// button-tag match first since it's less likely to misfire, then falls
-// back to matching any element by text.
+// button-tag match first since it's less likely to misfire.
 async function clickIfVisible(page, text) {
   const selectors = [`button:has-text("${text}")`, `text=${text}`];
   for (const selector of selectors) {
@@ -63,14 +122,11 @@ async function clickIfVisible(page, text) {
 // block later attempts to find the real "Instant Play" button underneath.
 async function closePhoneModalIfOpen(page) {
   try {
-    // "Play on Phone" is also a persistent menu button (not just a modal),
-    // so checking for that text alone caused false positives - it treated
-    // the normal menu as "a modal is open" on every single check. The QR
-    // popup specifically also shows "Scan with your camera", which the
-    // persistent button does not - require both before acting.
+    // "Play on Phone" is also a persistent menu button, so require the QR
+    // popup's "Scan with your camera" text too before treating it as a modal.
     const modalVisible =
-      (await page.locator('text=Play on Phone').first().isVisible({ timeout: 500 }).catch(() => false)) &&
-      (await page.locator('text=Scan with your camera').first().isVisible({ timeout: 500 }).catch(() => false));
+      (await page.locator("text=Play on Phone").first().isVisible({ timeout: 500 }).catch(() => false)) &&
+      (await page.locator("text=Scan with your camera").first().isVisible({ timeout: 500 }).catch(() => false));
     if (modalVisible) {
       console.log("Closing 'Play on Phone' QR modal to reveal the real join button.");
       const closeBtn = page.locator('button[aria-label="Close"]').first();
@@ -78,10 +134,7 @@ async function closePhoneModalIfOpen(page) {
         await closeBtn.click({ timeout: 1000 }).catch(() => {});
         await sleep(500);
       }
-      // No Escape-key fallback here - Escape often opens a game's own
-      // pause/settings menu instead of closing this popup, which is worse
-      // than just leaving the modal and letting the join-button matching
-      // below try to click "Instant Play" regardless.
+      // No Escape-key fallback: Escape often opens the game's own pause menu.
     }
   } catch {
     // No modal present - nothing to do.
@@ -89,18 +142,13 @@ async function closePhoneModalIfOpen(page) {
 }
 
 // Dismisses the "Game Error" / matchmaking error dialog if present, by
-// clicking its light-colored action button - never the X (that just leaves
-// the error on screen without resetting matchmaking state). That button's
-// label varies ("Main Menu", "Rejoin", etc. depending on the error), so we
-// match on the known variants rather than one fixed string.
+// clicking its action button (never the X, which leaves the error state).
 async function dismissErrorDialogIfPresent(page, botLabel) {
   try {
-    // Multiple known error-dialog headlines seen on this platform - add
-    // more here if you spot another variant.
     const errorPatterns = [
-      'text=Game Error',
-      'text=fatal runtime error',
-      'text=stopped after a fatal',
+      "text=Game Error",
+      "text=fatal runtime error",
+      "text=stopped after a fatal",
     ];
     let errorVisible = false;
     for (const pattern of errorPatterns) {
@@ -126,48 +174,31 @@ async function dismissErrorDialogIfPresent(page, botLabel) {
   return false;
 }
 
-// Try a handful of likely selectors/text for a "Play" / "Join" button.
-// Falls back to doing nothing if none are found — the page may auto-join.
+// Try a handful of specific labels for a join button. Generic words like
+// "Join"/"Start" are deliberately NOT used - they previously matched a
+// friend/party invite button and spammed real players with friend requests.
 async function tryClickPlay(page, botLabel = "join") {
-  // Close any "Play on Phone" (or similar) modal that may already be open -
-  // a generic "Play" match can accidentally trigger this instead of the
-  // real join button, since "Play on Phone" also contains the word "Play".
   await closePhoneModalIfOpen(page);
-  // Also clear a "Game Error" / matchmaking error dialog if one's already
-  // showing, so it doesn't block finding the real join button below.
   await dismissErrorDialogIfPresent(page, botLabel);
 
-  // Only specific, unambiguous phrases here - generic single words like
-  // "Join" or "Start" previously matched the wrong element (likely a
-  // friend/party invite button) and caused the bot to spam real players
-  // with friend requests. Better to sometimes miss the join button and
-  // just assume auto-join than to risk clicking something that affects
-  // real people.
   const labels = ["Instant Play", "Play Now", "Play in Browser"];
   for (const label of labels) {
     if (await clickIfVisible(page, label)) {
-      console.log(`Clicked "${label}" to join.`);
+      console.log(`[${botLabel}] Clicked "${label}" to join.`);
       return true;
     }
   }
 
-  console.log("No obvious play/join button found — assuming auto-join.");
+  console.log(`[${botLabel}] No obvious play/join button found - assuming auto-join.`);
   return false;
 }
 
-// Checks whether the game seems to have kicked us back to a join/play/
-// reconnect prompt, and clicks through it immediately if so. Reuses the
-// same candidate selectors as the initial join, since a disconnect often
-// just dumps you back on that same screen. Best-effort: if this specific
-// game's disconnect screen uses different text/selectors, this may miss
-// it - the fix is adding the right selector to this same list.
+// Checks whether the game kicked us back to a join/reconnect prompt, and
+// clicks through it if so. Specific phrases only (see note above).
 async function tryReconnectIfNeeded(page, botLabel) {
   await closePhoneModalIfOpen(page);
   const dismissedError = await dismissErrorDialogIfPresent(page, botLabel);
 
-  // Same reasoning as tryClickPlay above - specific phrases only, no bare
-  // "Join"/"Start"/"Play" matching, to avoid accidentally triggering a
-  // friend/party invite or other real social action against real players.
   const labels = ["Reconnect", "Rejoin", "Instant Play", "Play Now"];
   for (const label of labels) {
     if (await clickIfVisible(page, label)) {
@@ -180,7 +211,6 @@ async function tryReconnectIfNeeded(page, botLabel) {
   return dismissedError;
 }
 
-// Extract whatever title/description text is available on the page.
 async function extractGameInfo(page) {
   const title = await page.title().catch(() => "");
 
@@ -190,8 +220,6 @@ async function extractGameInfo(page) {
     .getAttribute("content")
     .catch(() => null);
 
-  // Grab visible text from likely description containers, plus a fallback
-  // of the first ~1500 characters of visible body text.
   const bodyText = await page
     .evaluate(() => document.body?.innerText || "")
     .catch(() => "");
@@ -203,21 +231,29 @@ async function extractGameInfo(page) {
   };
 }
 
+// If a text field (e.g. the chat box) still has focus, release it so the
+// movement keys below move the character instead of typing "wasd" into chat.
+async function blurTextFocus(page) {
+  await page
+    .evaluate(() => {
+      const a = document.activeElement;
+      if (a && (a.tagName === "INPUT" || a.tagName === "TEXTAREA" || a.isContentEditable)) {
+        a.blur();
+      }
+    })
+    .catch(() => {});
+}
+
 // Light, harmless exploration so the screenshots capture more than a static
-// splash screen: move the mouse around and press a few common game keys.
+// splash screen: move the mouse and hold a movement key briefly.
 async function nudgeAround(page) {
   try {
+    await blurTextFocus(page);
     const viewport = page.viewportSize() || { width: 1280, height: 800 };
     const x = Math.floor(Math.random() * viewport.width);
     const y = Math.floor(Math.random() * viewport.height);
     await page.mouse.move(x, y, { steps: 10 });
 
-    // Hold a movement key briefly rather than just tapping it - a single
-    // press/release often registers as barely a step in most web games,
-    // so screenshots end up looking like one static spot. Holding it for
-    // several hundred ms actually moves a character/camera enough to
-    // explore different parts of the map. Includes both arrow keys and
-    // WASD since games vary in which they listen for.
     const keys = [
       "ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight",
       "w", "a", "s", "d",
@@ -228,12 +264,108 @@ async function nudgeAround(page) {
     await sleep(400 + Math.floor(Math.random() * 500)); // hold ~0.4-0.9s
     await page.keyboard.up(key).catch(() => {});
   } catch {
-    // Non-fatal — the game canvas may not respond to synthetic input,
-    // that's fine, we still get screenshots of whatever state it's in.
+    // Non-fatal - the canvas may not respond to synthetic input.
   }
 }
 
-async function observeGame(page, botDir, botLabel) {
+// ---------- chat ----------
+// Finds a visible chat text field. This is heuristic - if allout.game's chat
+// uses something different, add its selector to this list.
+const CHAT_INPUT_SELECTORS = [
+  'input[placeholder*="chat" i]',
+  'textarea[placeholder*="chat" i]',
+  'input[placeholder*="message" i]',
+  'textarea[placeholder*="message" i]',
+  'input[placeholder*="say" i]',
+  'input[aria-label*="chat" i]',
+  'textarea[aria-label*="chat" i]',
+  '[contenteditable="true"][aria-label*="chat" i]',
+  '[contenteditable="true"]',
+];
+
+async function findChatInput(page) {
+  for (const selector of CHAT_INPUT_SELECTORS) {
+    try {
+      const el = page.locator(selector).first();
+      if (await el.isVisible({ timeout: 300 }).catch(() => false)) return el;
+    } catch {
+      // try next selector
+    }
+  }
+  return null;
+}
+
+// Types one message into the chat and presses Enter. If no chat box is
+// visible, presses Enter once to open chat (a common game convention) and
+// looks again. Never types blindly: if no text field is found, nothing is typed.
+async function sendChat(page, message) {
+  try {
+    let input = await findChatInput(page);
+    let triedOpening = false;
+    if (!input) {
+      triedOpening = true;
+      await page.keyboard.press("Enter").catch(() => {});
+      await sleep(500);
+      input = await findChatInput(page);
+    }
+    if (!input) {
+      // Enter may have opened a canvas-drawn chat we can't see/type into;
+      // press it again so we don't leave an invisible chat eating keys.
+      if (triedOpening) await page.keyboard.press("Enter").catch(() => {});
+      return { sent: false, reason: "no chat input found" };
+    }
+    await input.click({ timeout: 1500 });
+    await input.fill(message, { timeout: 1500 });
+    await page.keyboard.press("Enter");
+    return { sent: true };
+  } catch (err) {
+    return { sent: false, reason: err.message.split("\n")[0] };
+  }
+}
+
+function pickChatMessage(recent) {
+  const pool = CHAT_MESSAGES.filter((m) => !recent.includes(m));
+  const choices = pool.length > 0 ? pool : CHAT_MESSAGES;
+  const msg = choices[Math.floor(Math.random() * choices.length)];
+  recent.push(msg);
+  if (recent.length > 4) recent.shift();
+  return msg.slice(0, 100);
+}
+
+// Sends a chat message if it's time. Gives up after 3 failures in a row so a
+// game without findable chat doesn't get Enter pressed over and over.
+async function maybeChat(page, botDir, botLabel, chat) {
+  if (chat.disabled || Date.now() < chat.nextAt) return;
+  // Jitter the next send time by +/-20% so bots don't all talk in sync.
+  chat.nextAt = Date.now() + CHAT_INTERVAL_SECONDS * 1000 * (0.8 + Math.random() * 0.4);
+
+  const text = pickChatMessage(chat.recent);
+  const message = CHAT_PREFIX ? `${CHAT_PREFIX} ${text}` : text;
+  const result = await sendChat(page, message);
+  chat.log.push({ message, sent: result.sent, reason: result.reason || null });
+
+  if (result.sent) {
+    chat.failures = 0;
+    console.log(`[${botLabel}] Chat sent: "${message}"`);
+    await sleep(1200); // let the message render before the screenshot
+    const shotPath = path.join(botDir, `chat-${String(chat.shots.length).padStart(3, "0")}.jpg`);
+    try {
+      await page.screenshot({ path: shotPath, type: "jpeg", quality: 70 });
+      chat.shots.push(shotPath);
+    } catch {
+      // non-fatal
+    }
+  } else {
+    chat.failures++;
+    console.warn(`[${botLabel}] Chat failed (${chat.failures}/3): ${result.reason}`);
+    if (chat.failures >= 3) {
+      chat.disabled = true;
+      console.warn(`[${botLabel}] Giving up on chat for this run.`);
+    }
+  }
+}
+
+async function observeGame(page, botDir, botLabel, botIndex) {
   await ensureDir(botDir);
   const screenshots = [];
   let reconnectCount = 0;
@@ -241,13 +373,28 @@ async function observeGame(page, botDir, botLabel) {
   const intervalMs = SCREENSHOT_INTERVAL_SECONDS * 1000;
   const shots = Math.max(1, Math.floor(totalMs / intervalMs));
 
+  // Stagger first messages per bot so they don't all speak at once.
+  const chat = {
+    log: [],
+    shots: [],
+    recent: [],
+    failures: 0,
+    disabled: !CHAT_ENABLED,
+    nextAt: Date.now() + 8000 + botIndex * 7000 + Math.random() * 8000,
+  };
+
   for (let i = 0; i < shots; i++) {
-    const reconnected = await tryReconnectIfNeeded(page, botLabel);
-    if (reconnected) reconnectCount++;
+    // Skip the reconnect check on the first pass - the join click just
+    // happened and its button may still be on screen.
+    if (i > 0) {
+      const reconnected = await tryReconnectIfNeeded(page, botLabel);
+      if (reconnected) reconnectCount++;
+    }
+    await maybeChat(page, botDir, botLabel, chat);
     await nudgeAround(page);
-    const filePath = path.join(botDir, `shot-${String(i).padStart(3, "0")}.png`);
+    const filePath = path.join(botDir, `shot-${String(i).padStart(3, "0")}.jpg`);
     try {
-      await page.screenshot({ path: filePath });
+      await page.screenshot({ path: filePath, type: "jpeg", quality: 70 });
       screenshots.push(filePath);
       console.log(`[${botLabel}] Saved screenshot ${i + 1}/${shots}`);
     } catch (err) {
@@ -257,10 +404,11 @@ async function observeGame(page, botDir, botLabel) {
         break;
       }
     }
-    // Split the wait into smaller chunks with a nudge in between, so
-    // activity looks more continuous rather than one blip every interval.
+    // Split the wait with a nudge (and a chat check) in between so activity
+    // looks continuous rather than one blip per interval.
     const half = Math.floor(intervalMs / 2);
     await sleep(half);
+    await maybeChat(page, botDir, botLabel, chat);
     await nudgeAround(page);
     await sleep(intervalMs - half);
   }
@@ -269,16 +417,11 @@ async function observeGame(page, botDir, botLabel) {
     console.log(`[${botLabel}] Rejoined ${reconnectCount} time(s) during observation.`);
   }
 
-  return { screenshots, reconnectCount };
+  return { screenshots, reconnectCount, chat };
 }
 
-// Runs a single bot end-to-end: joins the game, extracts info, observes,
-// and closes its browser context. Bots share one underlying browser process
-// but each gets its own context (like a separate incognito window) so they
-// behave like independent players without the overhead of N full browsers -
-// important since GitHub's free runners only have 2 CPU cores / 7GB RAM,
-// and launching a whole separate Chromium per bot can starve everyone once
-// you're running more than a couple at once.
+// Runs one bot end-to-end. Bots share one browser process but each gets its
+// own context (like a separate incognito window).
 async function runBot(browser, botIndex) {
   const botLabel = `bot-${botIndex + 1}`;
   const botDir = path.join(outDir, botLabel);
@@ -287,9 +430,6 @@ async function runBot(browser, botIndex) {
   const context = await browser.newContext({ viewport: { width: 1280, height: 800 } });
   const page = await context.newPage();
 
-  // Surface crashes/disconnects clearly in the logs instead of failing
-  // silently - this is exactly what we want visibility into if a bot
-  // drops out partway through.
   page.on("crash", () => {
     console.error(`[${botLabel}] Page CRASHED at ${new Date().toISOString()}`);
   });
@@ -298,9 +438,8 @@ async function runBot(browser, botIndex) {
   });
 
   try {
-    // Game pages like this often keep a live connection (websocket/polling)
-    // running forever, so "networkidle" never fires. Wait for the basic
-    // page load instead, then give it extra time for assets to render.
+    // "networkidle" never fires on pages with live connections; wait for
+    // basic load, then give assets time to render.
     await page.goto(GAME_URL, { waitUntil: "load", timeout: 45000 });
     await sleep(8000);
 
@@ -311,27 +450,42 @@ async function runBot(browser, botIndex) {
     await sleep(3000);
 
     console.log(
-      `[${botLabel}] Observing for ~${OBSERVE_MINUTES} minute(s), screenshot every ${SCREENSHOT_INTERVAL_SECONDS}s...`
+      `[${botLabel}] Observing for ~${OBSERVE_MINUTES} minute(s), screenshot every ${SCREENSHOT_INTERVAL_SECONDS}s` +
+        (CHAT_ENABLED ? `, chat roughly every ${CHAT_INTERVAL_SECONDS}s...` : " (chat off)...")
     );
-    const { screenshots: screenshotPaths, reconnectCount } = await observeGame(
-      page,
-      botDir,
-      botLabel
-    );
+    const { screenshots, reconnectCount, chat } = await observeGame(page, botDir, botLabel, botIndex);
 
-    return { botLabel, info, screenshotPaths, reconnectCount };
+    return {
+      botLabel,
+      info,
+      screenshotPaths: screenshots,
+      reconnectCount,
+      chatLog: chat.log,
+      chatShots: chat.shots,
+      chatGaveUp: chat.disabled && CHAT_ENABLED,
+    };
   } catch (err) {
     console.error(`[${botLabel}] Bot failed: ${err.message}`);
-    return { botLabel, info: { title: "", metaDescription: null, bodyTextSnippet: "" }, screenshotPaths: [], error: err.message };
+    return {
+      botLabel,
+      info: { title: "", metaDescription: null, bodyTextSnippet: "" },
+      screenshotPaths: [],
+      reconnectCount: 0,
+      chatLog: [],
+      chatShots: [],
+      chatGaveUp: false,
+      error: err.message,
+    };
   } finally {
     await context.close().catch(() => {});
   }
 }
 
+// ---------- report ----------
 async function buildReportWithClaude({ url, botResults }) {
   if (!ANTHROPIC_API_KEY) {
     const note =
-      "No ANTHROPIC_API_KEY set — skipping AI summary. " +
+      "No ANTHROPIC_API_KEY set - skipping AI summary. " +
       "Add your key to .env (or the ANTHROPIC_API_KEY secret) and re-run to " +
       "generate the written report. Raw screenshots and page info have been " +
       "saved for this run.";
@@ -341,144 +495,49 @@ async function buildReportWithClaude({ url, botResults }) {
 
   const client = new Anthropic({ apiKey: ANTHROPIC_API_KEY });
 
-  // Use the first bot's page info for the shared description (it's the same
-  // game for all of them), and pull a capped number of screenshots from
-  // each bot so the request stays a reasonable size.
   const info = botResults[0].info;
   const imageBlocks = [];
   const perBotSections = [];
 
-  for (const { botLabel, screenshotPaths, reconnectCount } of botResults) {
-    const sampled = screenshotPaths.slice(0, MAX_SCREENSHOTS_PER_BOT_FOR_REPORT);
+  for (const { botLabel, screenshotPaths, reconnectCount, chatLog, chatShots, chatGaveUp } of botResults) {
+    const sampled = sampleEvenly(screenshotPaths, MAX_SCREENSHOTS_PER_BOT_FOR_REPORT);
+    const chatSampled = sampleEvenly(chatShots, MAX_CHAT_SCREENSHOTS_PER_BOT_FOR_REPORT);
     const reconnectNote = reconnectCount > 0 ? `, rejoined ${reconnectCount}x after being disconnected` : "";
-    perBotSections.push(`${botLabel}: ${sampled.length} screenshots attached${reconnectNote}`);
+
+    let chatNote = "";
+    if (CHAT_ENABLED) {
+      const sentCount = chatLog.filter((c) => c.sent).length;
+      chatNote = `; chat: ${sentCount}/${chatLog.length} messages typed+submitted`;
+      if (chatGaveUp) chatNote += " (bot gave up after repeatedly failing to find a chat input)";
+      const sentMsgs = chatLog.filter((c) => c.sent).map((c) => `"${c.message}"`);
+      if (sentMsgs.length) chatNote += ` - sent: ${sentMsgs.join(", ")}`;
+    }
+
+    perBotSections.push(
+      `${botLabel}: ${sampled.length} screenshots + ${chatSampled.length} post-chat screenshots attached${reconnectNote}${chatNote}`
+    );
+
     for (const p of sampled) {
       const data = await fs.readFile(p);
       imageBlocks.push({ type: "text", text: `[${botLabel} screenshot]` });
       imageBlocks.push({
         type: "image",
-        source: {
-          type: "base64",
-          media_type: "image/png",
-          data: data.toString("base64"),
-        },
+        source: { type: "base64", media_type: "image/jpeg", data: data.toString("base64") },
+      });
+    }
+    for (const p of chatSampled) {
+      const data = await fs.readFile(p);
+      imageBlocks.push({ type: "text", text: `[${botLabel} screenshot taken ~1s after submitting a chat message]` });
+      imageBlocks.push({
+        type: "image",
+        source: { type: "base64", media_type: "image/jpeg", data: data.toString("base64") },
       });
     }
   }
 
   const multiBot = botResults.length > 1;
 
-  const systemPrompt = `You are an experienced game QA playtester and design
-reviewer. You are given a game's title/description text plus timelapse
-screenshots taken while ${multiBot ? `${botResults.length} independent bots` : "a bot"}
-idled/explored in the game for a few minutes${multiBot ? ", each as a separate simulated player joining at the same time" : ""}.
-Write a concise, useful report for the developer covering:
-
-1. Original concept - your best understanding of what the game is trying to be
-2. What's working - genuine strengths visible in the screenshots/description
-3. Possible bugs or issues - anything that looks broken, stuck, unclear, or
-   inconsistent across the screenshots (e.g. UI overlap, nothing changing
-   over time when it should, error states, empty/blank screens). Pay close
-   attention to any bot noted below as having rejoined after a disconnect -
-   that means the session got kicked and had to rejoin mid-observation,
-   which is worth flagging explicitly even if the rest of the screenshots
-   look fine, since it likely affects real players too (e.g. a guest/
-   anonymous session timeout).${multiBot ? `
-4. Multiplayer observations - since screenshots are labeled by bot, note any
-   differences between bots (e.g. one stuck while others progress, players
-   not seeing each other, desync, lobby/matchmaking issues)` : ""}
-${multiBot ? "5" : "4"}. Improvement suggestions - concrete, actionable ideas
-
-Be honest and specific. If the screenshots barely change, say so plainly -
-that itself may be a bug (e.g. the game failing to load or respond) rather
-than assume it's fine. Format the report in clean markdown with headers.`;
-
-  const userText = `Game URL: ${url}
-Page title: ${info.title || "(none found)"}
-Meta description: ${info.metaDescription || "(none found)"}
-
-Visible page text (truncated):
-${info.bodyTextSnippet || "(none captured)"}
-
-${botResults.length} bot(s) observed this game in parallel, each roughly every
-${SCREENSHOT_INTERVAL_SECONDS}s over ~${OBSERVE_MINUTES} minutes:
-${perBotSections.join("\n")}
-
-Screenshots below are labeled by which bot took them, in order.`;
-
-  const response = await client.messages.create({
-    model: MODEL,
-    max_tokens: 1500,
-    system: systemPrompt,
-    messages: [
-      {
-        role: "user",
-        content: [{ type: "text", text: userText }, ...imageBlocks],
-      },
-    ],
-  });
-
-  const text = response.content
-    .filter((block) => block.type === "text")
-    .map((block) => block.text)
-    .join("\n");
-
-  return text;
-}
-
-async function main() {
-  console.log(
-    `Starting ${BOT_COUNT} bot(s) against: ${GAME_URL}`
-  );
-  await ensureDir(outDir);
-
-  const browser = await chromium.launch();
-  let botResults;
-  try {
-    botResults = await Promise.all(
-      Array.from({ length: BOT_COUNT }, (_, i) => runBot(browser, i))
-    );
-  } finally {
-    await browser.close();
-  }
-
-  const failedBots = botResults.filter((r) => r.error);
-  if (failedBots.length > 0) {
-    console.warn(
-      `${failedBots.length}/${BOT_COUNT} bot(s) failed: ${failedBots
-        .map((r) => `${r.botLabel} (${r.error})`)
-        .join(", ")}`
-    );
-  }
-  // Only bots that actually produced screenshots are useful for the report.
-  const usableBots = botResults.filter((r) => r.screenshotPaths.length > 0);
-  if (usableBots.length === 0) {
-    throw new Error("No bots produced any screenshots - nothing to report.");
-  }
-
-  console.log("Generating report...");
-  const report = await buildReportWithClaude({ url: GAME_URL, botResults: usableBots });
-
-  const info = usableBots[0].info;
-  const failedNote =
-    failedBots.length > 0
-      ? `\n**Note:** ${failedBots.length}/${BOT_COUNT} bot(s) failed to produce useful data and were excluded from the report below (see logs for details).\n`
-      : "";
-  const totalReconnects = usableBots.reduce((sum, b) => sum + (b.reconnectCount || 0), 0);
-  const reconnectNote =
-    totalReconnects > 0
-      ? `\n**Note:** Bots were disconnected and had to rejoin ${totalReconnects} time(s) total across the observation window - see the report below for details.\n`
-      : "";
-  const reportPath = path.join(outDir, "report.md");
-  await fs.writeFile(
-    reportPath,
-    `# Playtest report\n\n**Game:** ${info.title || GAME_URL}\n**URL:** ${GAME_URL}\n**Run:** ${runId}\n**Bots:** ${BOT_COUNT}\n${failedNote}${reconnectNote}\n---\n\n${report}\n`
-  );
-
-  console.log(`\nDone. Report saved to: ${reportPath}`);
-}
-
-main().catch((err) => {
-  console.error("Bot run failed:", err);
-  process.exit(1);
-});
+  const sections = [
+    "Original concept - your best understanding of what the game is trying to be",
+    "What's working - genuine strengths visible in the screenshots/description",
+    `Possible bugs or issues - anything that looks broken, stuck, unclear, or inconsistent across the screenshots (e.g. UI overlap, nothing changing over time when it should, error states, empty/blank screens). Pay close attention to any bot noted below as having rejoined after a disconnect - that means the session got kicked and had to rejoin mid-observation, which is worth flagging explicitly even if the rest of the screenshots look fine, since it likely affects real players too (e.g. a guest/an
