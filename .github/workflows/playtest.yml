@@ -22,6 +22,11 @@ on:
         required: false
         default: "1"
         type: string
+      headed:
+        description: "Run a real (non-headless) Chrome under a virtual display - try this if the game keeps crashing (true/false)"
+        required: false
+        default: "false"
+        type: string
       job_timeout_minutes:
         description: "Max minutes before the whole run is force-cancelled (set to observe_minutes + ~15)"
         required: false
@@ -45,21 +50,40 @@ jobs:
         with:
           node-version: "20"
 
+      - name: Check index.js is complete
+        run: |
+          echo "index.js: $(wc -l < index.js) lines, $(wc -c < index.js) bytes (expected about 685 lines / 26000 bytes)"
+          node --check index.js || {
+            echo "::error::index.js is incomplete or corrupted (usually a truncated copy/paste). Re-upload the whole file with Add file > Upload files."
+            exit 1
+          }
+
       - name: Install dependencies
         run: npm ci || npm install
 
       - name: Install Chromium
         run: npx playwright install --with-deps chromium
 
+      - name: Install virtual display (headed mode only)
+        if: ${{ inputs.headed == 'true' }}
+        run: sudo apt-get update && sudo apt-get install -y xvfb
+
       - name: Run playtester bot
         env:
+          HEADLESS: ${{ inputs.headed == 'true' && 'false' || 'true' }}
+          HEADED: ${{ inputs.headed }}
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
           OBSERVE_MINUTES: ${{ inputs.observe_minutes }}
           SCREENSHOT_INTERVAL_SECONDS: ${{ inputs.screenshot_interval_seconds }}
           BOT_COUNT: ${{ inputs.bot_count }}
           GAME_URL: ${{ inputs.game_url }}
         # Passed via env var so a crafted link can never run as shell code.
-        run: node index.js "$GAME_URL"
+        run: |
+          if [ "$HEADED" = "true" ]; then
+            xvfb-run -a --server-args="-screen 0 1280x1024x24" node index.js "$GAME_URL"
+          else
+            node index.js "$GAME_URL"
+          fi
 
       - name: Post report to job summary
         if: always()
@@ -70,6 +94,12 @@ jobs:
           else
             echo "No report.md found - check the uploaded artifact for screenshots/logs." >> "$GITHUB_STEP_SUMMARY"
           fi
+          # Browser-side errors per bot (helps explain "fatal runtime error" crashes)
+          for f in $(find runs -name "console.log" 2>/dev/null | sort | head -n 3); do
+            if [ -s "$f" ]; then
+              { echo ""; echo "### Browser log: $f"; echo '```'; head -n 25 "$f"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+            fi
+          done
 
       - name: Upload run artifacts
         if: always()
