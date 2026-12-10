@@ -115,23 +115,60 @@ async function closePhoneModalIfOpen(page) {
   }
 }
 
-// Dismisses the "Game Error" / matchmaking error dialog if present, by
-// clicking its action button (never the X, which leaves the error state).
+// Is the selector visible in the page OR any iframe? Playwright locators do
+// not look inside iframes by default, and games are often embedded in one.
+async function visibleInAnyFrame(page, selector) {
+  for (const frame of page.frames()) {
+    try {
+      const el = frame.locator(selector).first();
+      if (await el.isVisible({ timeout: 300 }).catch(() => false)) return true;
+    } catch {
+      // frame may have navigated/detached - ignore
+    }
+  }
+  return false;
+}
+
+// How many times each bot has reloaded after a fatal client crash.
+const reloadCounts = new Map();
+const MAX_RELOADS_PER_BOT = 5;
+
+// Handles two kinds of error screens:
+//  1. "The web client stopped after a fatal runtime error. Reload this page
+//     to continue." - the only fix is a page reload (its "Back" button just
+//     leaves the game), so we reload and let the caller click Play again.
+//  2. A "Game Error" / matchmaking dialog with an action button - click it
+//     (never the X, which leaves the error state in place).
 async function dismissErrorDialogIfPresent(page, botLabel) {
   try {
-    const errorPatterns = [
-      "text=Game Error",
-      "text=fatal runtime error",
+    const fatalPatterns = [
       "text=stopped after a fatal",
+      "text=fatal runtime error",
+      "text=Reload this page",
     ];
-    let errorVisible = false;
-    for (const pattern of errorPatterns) {
-      if (await page.locator(pattern).first().isVisible({ timeout: 500 }).catch(() => false)) {
-        errorVisible = true;
-        break;
+    for (const pattern of fatalPatterns) {
+      if (await visibleInAnyFrame(page, pattern)) {
+        const used = reloadCounts.get(botLabel) || 0;
+        if (used >= MAX_RELOADS_PER_BOT) {
+          if (used === MAX_RELOADS_PER_BOT) {
+            console.warn(`[${botLabel}] Client crashed again - reached the ${MAX_RELOADS_PER_BOT}-reload limit, leaving it as is.`);
+            reloadCounts.set(botLabel, used + 1);
+          }
+          return false;
+        }
+        reloadCounts.set(botLabel, used + 1);
+        console.warn(`[${botLabel}] Web client crashed (fatal runtime error) - reloading page (${used + 1}/${MAX_RELOADS_PER_BOT}).`);
+        await page.reload({ waitUntil: "load", timeout: 45000 }).catch((err) => {
+          console.warn(`[${botLabel}] Reload failed: ${String(err.message).split("\n")[0]}`);
+        });
+        await sleep(8000); // let the game client start again
+        return true;
       }
     }
-    if (!errorVisible) return false;
+
+    if (!(await page.locator("text=Game Error").first().isVisible({ timeout: 500 }).catch(() => false))) {
+      return false;
+    }
 
     const actionLabels = ["Resume", "Main Menu", "Rejoin", "Try Again", "Retry"];
     for (const label of actionLabels) {
@@ -209,20 +246,20 @@ async function extractGameInfo(page) {
 // splash screen: move the mouse and hold a movement key briefly.
 async function nudgeAround(page) {
   try {
+    await page.evaluate(() => window.scrollTo(0, 0)).catch(() => {});
     const viewport = page.viewportSize() || { width: 1280, height: 800 };
     const x = Math.floor(Math.random() * viewport.width);
     const y = Math.floor(Math.random() * viewport.height);
     await page.mouse.move(x, y, { steps: 10 });
 
-    const keys = [
-      "ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight",
-      "w", "a", "s", "d",
-      "Space",
-    ];
+    // WASD only: arrow keys and Space scroll the host page when the game
+    // doesn't have keyboard focus, pushing the game out of the screenshots.
+    const keys = ["w", "a", "s", "d"];
     const key = keys[Math.floor(Math.random() * keys.length)];
     await page.keyboard.down(key).catch(() => {});
     await sleep(400 + Math.floor(Math.random() * 500)); // hold ~0.4-0.9s
     await page.keyboard.up(key).catch(() => {});
+    await page.evaluate(() => window.scrollTo(0, 0)).catch(() => {});
   } catch {
     // Non-fatal - the canvas may not respond to synthetic input.
   }
@@ -421,9 +458,21 @@ async function main() {
   console.log(`Starting ${BOT_COUNT} bot(s) against: ${GAME_URL}`);
   await ensureDir(outDir);
 
+  // GitHub runners have no GPU, so WebGL games can crash the client ("fatal
+  // runtime error"). Software rendering plus a non-/dev/shm temp dir (the
+  // runner's /dev/shm is tiny) makes that much less likely. Set
+  // SOFTWARE_GL=false to switch these flags off.
   const browser = await chromium.launch(
-    boolEnv("SOFTWARE_GL", false)
-      ? { args: ["--use-angle=swiftshader", "--ignore-gpu-blocklist"] }
+    boolEnv("SOFTWARE_GL", true)
+      ? {
+          args: [
+            "--use-gl=angle",
+            "--use-angle=swiftshader",
+            "--enable-unsafe-swiftshader",
+            "--ignore-gpu-blocklist",
+            "--disable-dev-shm-usage",
+          ],
+        }
       : {}
   );
   let botResults;
