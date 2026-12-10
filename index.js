@@ -72,24 +72,102 @@ function sampleEvenly(items, max) {
   );
 }
 
-// Clicks the first visible element containing this text, regardless of
-// whether it's an actual <button> tag or a styled <div>/<span> acting like
-// one (common in canvas-overlay game UIs). Tries the more precise
-// button-tag match first since it's less likely to misfire.
+// Scrolls the page (and any inner scrolled container) back to the top, so the
+// game frame and its Play button are on screen. Arrow keys, clicks and focus
+// changes can all leave the page scrolled down.
+async function scrollToTop(page) {
+  await page
+    .evaluate(() => {
+      window.scrollTo(0, 0);
+      if (document.documentElement) document.documentElement.scrollTop = 0;
+      if (document.body) document.body.scrollTop = 0;
+      for (const el of document.querySelectorAll("*")) {
+        if (el.scrollTop > 0) el.scrollTop = 0;
+      }
+    })
+    .catch(() => {});
+}
+
+// Frames we're willing to CLICK in: the main page, plus iframes served from
+// allout.game (where the game itself runs). Third-party iframes - ads - are
+// never clicked, since they often contain their own "Play Now" buttons.
+const GAME_HOST = (() => {
+  try {
+    return new URL(GAME_URL).hostname;
+  } catch {
+    return "allout.game";
+  }
+})();
+function isClickableFrame(page, frame) {
+  if (frame === page.mainFrame()) return true;
+  try {
+    const host = new URL(frame.url()).hostname;
+    return host === GAME_HOST || host === "allout.game" || host.endsWith(".allout.game");
+  } catch {
+    return false;
+  }
+}
+
+// Clicks the first visible element containing this text (searching the page
+// and the game's iframes), whether it's a real <button> or a styled
+// <div>/<span> acting like one. Tries the precise button match first.
 async function clickIfVisible(page, text) {
   const selectors = [`button:has-text("${text}")`, `text=${text}`];
-  for (const selector of selectors) {
+  for (const frame of page.frames()) {
+    if (!isClickableFrame(page, frame)) continue;
+    for (const selector of selectors) {
+      try {
+        const el = frame.locator(selector).first();
+        if (await el.isVisible({ timeout: 800 }).catch(() => false)) {
+          await el.scrollIntoViewIfNeeded({ timeout: 1500 }).catch(() => {});
+          await el.click({ timeout: 2000 });
+          return true;
+        }
+      } catch {
+        // try the next selector strategy / frame
+      }
+    }
+  }
+  return false;
+}
+
+// Same, but the element's text must be EXACTLY this (so "Play" can't match
+// "Play on Phone" or "Play Next").
+async function clickExactIfVisible(page, text) {
+  for (const frame of page.frames()) {
+    if (!isClickableFrame(page, frame)) continue;
     try {
-      const el = page.locator(selector).first();
+      const el = frame.locator(`text="${text}"`).first();
       if (await el.isVisible({ timeout: 800 }).catch(() => false)) {
+        await el.scrollIntoViewIfNeeded({ timeout: 1500 }).catch(() => {});
         await el.click({ timeout: 2000 });
         return true;
       }
     } catch {
-      // try the next selector strategy
+      // try next frame
     }
   }
   return false;
+}
+
+// Logs the visible button-like texts so, when no Play button is found, the job
+// log shows what IS on screen (and we can add the right label).
+async function logVisibleButtons(page, botLabel) {
+  const found = [];
+  for (const frame of page.frames()) {
+    if (!isClickableFrame(page, frame)) continue;
+    const texts = await frame
+      .evaluate(() =>
+        [...document.querySelectorAll('button, [role="button"], a')]
+          .filter((el) => el.offsetParent !== null)
+          .map((el) => (el.innerText || el.getAttribute("aria-label") || "").trim().replace(/\s+/g, " "))
+          .filter((t) => t && t.length < 40)
+          .slice(0, 20)
+      )
+      .catch(() => []);
+    found.push(...texts);
+  }
+  console.log(`[${botLabel}] Visible buttons: ${found.length ? [...new Set(found)].join(" | ") : "(none found)"}`);
 }
 
 // Closes a "Play on Phone" (QR code) modal if one is open, so it doesn't
@@ -185,28 +263,43 @@ async function dismissErrorDialogIfPresent(page, botLabel) {
   return false;
 }
 
-// Try a handful of specific labels for a join button. Generic words like
-// "Join"/"Start" are deliberately NOT used - they previously matched a
-// friend/party invite button and spammed real players with friend requests.
+// Looks for a join button for up to ~30s (the game page may still be loading,
+// or the page may have been scrolled away from it), scrolling to the top
+// before each look. Generic words like "Join"/"Start" are deliberately NOT
+// used - they previously matched a friend/party invite button and spammed
+// real players with friend requests. Exact "Play" is safe: it can't match
+// "Play on Phone" or "Play Next".
 async function tryClickPlay(page, botLabel = "join") {
-  await closePhoneModalIfOpen(page);
-  await dismissErrorDialogIfPresent(page, botLabel);
-
   const labels = ["Instant Play", "Play Now", "Play in Browser"];
-  for (const label of labels) {
-    if (await clickIfVisible(page, label)) {
-      console.log(`[${botLabel}] Clicked "${label}" to join.`);
+  const deadline = Date.now() + 30000;
+  while (true) {
+    await scrollToTop(page);
+    await closePhoneModalIfOpen(page);
+    await dismissErrorDialogIfPresent(page, botLabel);
+
+    for (const label of labels) {
+      if (await clickIfVisible(page, label)) {
+        console.log(`[${botLabel}] Clicked "${label}" to join.`);
+        return true;
+      }
+    }
+    if (await clickExactIfVisible(page, "Play")) {
+      console.log(`[${botLabel}] Clicked "Play" to join.`);
       return true;
     }
+    if (Date.now() >= deadline) break;
+    await sleep(2000);
   }
 
   console.log(`[${botLabel}] No obvious play/join button found - assuming auto-join.`);
+  await logVisibleButtons(page, botLabel);
   return false;
 }
 
 // Checks whether the game kicked us back to a join/reconnect prompt, and
 // clicks through it if so. Specific phrases only (see note above).
 async function tryReconnectIfNeeded(page, botLabel) {
+  await scrollToTop(page);
   await closePhoneModalIfOpen(page);
   const dismissedError = await dismissErrorDialogIfPresent(page, botLabel);
 
@@ -246,7 +339,7 @@ async function extractGameInfo(page) {
 // splash screen: move the mouse and hold a movement key briefly.
 async function nudgeAround(page) {
   try {
-    await page.evaluate(() => window.scrollTo(0, 0)).catch(() => {});
+    await scrollToTop(page);
     const viewport = page.viewportSize() || { width: 1280, height: 800 };
     const x = Math.floor(Math.random() * viewport.width);
     const y = Math.floor(Math.random() * viewport.height);
@@ -259,7 +352,7 @@ async function nudgeAround(page) {
     await page.keyboard.down(key).catch(() => {});
     await sleep(400 + Math.floor(Math.random() * 500)); // hold ~0.4-0.9s
     await page.keyboard.up(key).catch(() => {});
-    await page.evaluate(() => window.scrollTo(0, 0)).catch(() => {});
+    await scrollToTop(page);
   } catch {
     // Non-fatal - the canvas may not respond to synthetic input.
   }
@@ -315,8 +408,41 @@ async function runBot(browser, botIndex) {
   const botDir = path.join(outDir, botLabel);
 
   console.log(`[${botLabel}] Joining: ${GAME_URL}`);
-  const context = await browser.newContext({ viewport: { width: 1280, height: 800 } });
+  // Headless Chrome's default user-agent contains "HeadlessChrome", which some
+  // game clients treat as unsupported. Present a standard Chrome UA instead
+  // (set NORMAL_UA=false to keep the default).
+  const contextOptions = { viewport: { width: 1280, height: 800 } };
+  if (boolEnv("NORMAL_UA", true)) {
+    contextOptions.userAgent =
+      `Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${browser.version()} Safari/537.36`;
+  }
+  const context = await browser.newContext(contextOptions);
   const page = await context.newPage();
+
+  // Record browser-side errors so a "fatal runtime error" can be explained.
+  // Everything goes to runs/<id>/bot-N/console.log; the first few real errors
+  // are also printed straight into the job log.
+  const diagLines = [];
+  let printedErrors = 0;
+  const record = (kind, text, print) => {
+    if (diagLines.length >= 400) return;
+    const line = `${new Date().toISOString()} [${kind}] ${String(text).replace(/\s+/g, " ").slice(0, 400)}`;
+    diagLines.push(line);
+    if (print && printedErrors < 12) {
+      printedErrors++;
+      console.warn(`[${botLabel}] browser ${kind}: ${line.split("] ").slice(1).join("] ")}`);
+    }
+  };
+  page.on("console", (msg) => {
+    if (msg.type() === "error") record("console.error", msg.text(), true);
+    else if (msg.type() === "warning") record("console.warning", msg.text(), false);
+  });
+  page.on("pageerror", (err) => {
+    record("pageerror", (err.stack || err.message || String(err)).split("\n").slice(0, 3).join(" | "), true);
+  });
+  page.on("requestfailed", (req) => {
+    record("requestfailed", `${req.url().slice(0, 150)} ${req.failure()?.errorText || ""}`, false);
+  });
 
   page.on("crash", () => {
     console.error(`[${botLabel}] Page CRASHED at ${new Date().toISOString()}`);
@@ -333,6 +459,27 @@ async function runBot(browser, botIndex) {
 
     const info = await extractGameInfo(page);
     console.log(`[${botLabel}] Extracted page info:`, info.title);
+
+    // One-time graphics check (first bot only): a game client that needs
+    // WebGL/WebGPU will hit a fatal error on a machine without either.
+    if (botIndex === 0) {
+      const gfx = await page
+        .evaluate(() => {
+          try {
+            const c = document.createElement("canvas");
+            const g = c.getContext("webgl2") || c.getContext("webgl");
+            if (!g) return "NO WebGL available";
+            const ext = g.getExtension("WEBGL_debug_renderer_info");
+            const kind = typeof WebGL2RenderingContext !== "undefined" && g instanceof WebGL2RenderingContext ? "WebGL2" : "WebGL1";
+            return `${kind}, renderer: ${ext ? g.getParameter(ext.UNMASKED_RENDERER_WEBGL) : "unknown"}, navigator.gpu (WebGPU): ${!!navigator.gpu}`;
+          } catch (e) {
+            return "check failed: " + e.message;
+          }
+        })
+        .catch(() => "check failed");
+      console.log(`[${botLabel}] Graphics: ${gfx}`);
+      record("graphics", gfx, false);
+    }
 
     await tryClickPlay(page, botLabel);
     await sleep(3000);
@@ -358,6 +505,12 @@ async function runBot(browser, botIndex) {
       error: err.message,
     };
   } finally {
+    try {
+      await ensureDir(botDir);
+      await fs.writeFile(path.join(botDir, "console.log"), diagLines.join("\n") + "\n");
+    } catch {
+      // diagnostics are best-effort
+    }
     await context.close().catch(() => {});
   }
 }
@@ -382,150 +535,4 @@ async function buildReportWithClaude({ url, botResults }) {
 
   for (const { botLabel, screenshotPaths, reconnectCount } of botResults) {
     const sampled = sampleEvenly(screenshotPaths, MAX_SCREENSHOTS_PER_BOT_FOR_REPORT);
-    const reconnectNote = reconnectCount > 0 ? `, rejoined ${reconnectCount}x after being disconnected` : "";
-
-    perBotSections.push(
-      `${botLabel}: ${sampled.length} screenshots attached${reconnectNote}`
-    );
-
-    for (const p of sampled) {
-      const data = await fs.readFile(p);
-      imageBlocks.push({ type: "text", text: `[${botLabel} screenshot]` });
-      imageBlocks.push({
-        type: "image",
-        source: { type: "base64", media_type: "image/jpeg", data: data.toString("base64") },
-      });
-    }
-  }
-
-  const multiBot = botResults.length > 1;
-
-  const sections = [
-    "Original concept - your best understanding of what the game is trying to be",
-    "What's working - genuine strengths visible in the screenshots/description",
-    `Possible bugs or issues - anything that looks broken, stuck, unclear, or inconsistent across the screenshots (e.g. UI overlap, nothing changing over time when it should, error states, empty/blank screens). Pay close attention to any bot noted below as having rejoined after a disconnect - that means the session got kicked and had to rejoin mid-observation, which is worth flagging explicitly even if the rest of the screenshots look fine, since it likely affects real players too (e.g. a guest/anonymous session timeout).`,
-  ];
-  if (multiBot) {
-    sections.push(
-      "Multiplayer observations - screenshots are labeled by bot; note any differences between bots (e.g. one stuck while others progress, players not seeing each other, desync, lobby/matchmaking issues)"
-    );
-  }
-  sections.push("Improvement suggestions - concrete, actionable ideas");
-
-  const systemPrompt = `You are an experienced game QA playtester and design reviewer. You are given a game's title/description text plus timelapse screenshots taken while ${
-    multiBot ? `${botResults.length} independent bots` : "a bot"
-  } idled/explored in the game for a few minutes${
-    multiBot ? ", each as a separate simulated player joining at the same time" : ""
-  }.
-Write a concise, useful report for the developer covering:
-
-${sections.map((s, i) => `${i + 1}. ${s}`).join("\n")}
-
-Be honest and specific. If the screenshots barely change, say so plainly - that itself may be a bug (e.g. the game failing to load or respond) rather than assume it's fine. Format the report in clean markdown with headers.`;
-
-  const userText = `Game URL: ${url}
-Page title: ${info.title || "(none found)"}
-Meta description: ${info.metaDescription || "(none found)"}
-
-Visible page text (truncated):
-${info.bodyTextSnippet || "(none captured)"}
-
-${botResults.length} bot(s) observed this game in parallel, taking a screenshot roughly every
-${SCREENSHOT_INTERVAL_SECONDS}s over ~${OBSERVE_MINUTES} minutes (screenshots below are sampled evenly across the run):
-${perBotSections.join("\n")}
-
-Screenshots below are labeled by which bot took them, in order.`;
-
-  const response = await client.messages.create({
-    model: MODEL,
-    max_tokens: 4000,
-    system: systemPrompt,
-    messages: [
-      {
-        role: "user",
-        content: [{ type: "text", text: userText }, ...imageBlocks],
-      },
-    ],
-  });
-
-  return response.content
-    .filter((block) => block.type === "text")
-    .map((block) => block.text)
-    .join("\n");
-}
-
-async function main() {
-  console.log(`Starting ${BOT_COUNT} bot(s) against: ${GAME_URL}`);
-  await ensureDir(outDir);
-
-  // GitHub runners have no GPU, so WebGL games can crash the client ("fatal
-  // runtime error"). Software rendering plus a non-/dev/shm temp dir (the
-  // runner's /dev/shm is tiny) makes that much less likely. Set
-  // SOFTWARE_GL=false to switch these flags off.
-  const browser = await chromium.launch(
-    boolEnv("SOFTWARE_GL", true)
-      ? {
-          args: [
-            "--use-gl=angle",
-            "--use-angle=swiftshader",
-            "--enable-unsafe-swiftshader",
-            "--ignore-gpu-blocklist",
-            "--disable-dev-shm-usage",
-          ],
-        }
-      : {}
-  );
-  let botResults;
-  try {
-    botResults = await Promise.all(
-      Array.from({ length: BOT_COUNT }, (_, i) => runBot(browser, i))
-    );
-  } finally {
-    await browser.close();
-  }
-
-  const failedBots = botResults.filter((r) => r.error);
-  if (failedBots.length > 0) {
-    console.warn(
-      `${failedBots.length}/${BOT_COUNT} bot(s) failed: ${failedBots
-        .map((r) => `${r.botLabel} (${r.error})`)
-        .join(", ")}`
-    );
-  }
-  const usableBots = botResults.filter((r) => r.screenshotPaths.length > 0);
-  if (usableBots.length === 0) {
-    throw new Error("No bots produced any screenshots - nothing to report.");
-  }
-
-  console.log("Generating report...");
-  let report;
-  try {
-    report = await buildReportWithClaude({ url: GAME_URL, botResults: usableBots });
-  } catch (err) {
-    console.error("Report generation failed:", err);
-    report = `**AI report failed:** ${err.message}\n\nScreenshots were still saved for this run.`;
-  }
-
-  const info = usableBots[0].info;
-  const failedNote =
-    failedBots.length > 0
-      ? `\n**Note:** ${failedBots.length}/${BOT_COUNT} bot(s) failed to produce useful data and were excluded from the report below (see logs for details).\n`
-      : "";
-  const totalReconnects = usableBots.reduce((sum, b) => sum + (b.reconnectCount || 0), 0);
-  const reconnectNote =
-    totalReconnects > 0
-      ? `\n**Note:** Bots were disconnected and had to rejoin ${totalReconnects} time(s) total across the observation window - see the report below for details.\n`
-      : "";
-  const reportPath = path.join(outDir, "report.md");
-  await fs.writeFile(
-    reportPath,
-    `# Playtest report\n\n**Game:** ${info.title || GAME_URL}\n**URL:** ${GAME_URL}\n**Run:** ${runId}\n**Bots:** ${BOT_COUNT}\n${failedNote}${reconnectNote}\n---\n\n${report}\n`
-  );
-
-  console.log(`\nDone. Report saved to: ${reportPath}`);
-}
-
-main().catch((err) => {
-  console.error("Bot run failed:", err);
-  process.exit(1);
-});
+    const reconnectNote = reconnectC
