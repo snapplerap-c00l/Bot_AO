@@ -27,41 +27,8 @@ const BOT_COUNT = Math.floor(numEnv("BOT_COUNT", 1, 1, 10));
 const ANTHROPIC_API_KEY = process.env.ANTHROPIC_API_KEY;
 const MODEL = process.env.CLAUDE_MODEL || "claude-sonnet-5-5";
 
-// Chat: bots periodically type a short message into the game's chat.
-const CHAT_ENABLED = boolEnv("CHAT_ENABLED", true);
-const CHAT_INTERVAL_SECONDS = numEnv("CHAT_INTERVAL_SECONDS", 45, 10, 600);
-// Every message is prefixed so other players/devs can tell it's a test bot.
-// Set CHAT_PREFIX="" to turn the prefix off (only do that on your own games).
-const CHAT_PREFIX = process.env.CHAT_PREFIX ?? "[playtest bot]";
-const DEFAULT_CHAT_MESSAGES = [
-  "hey everyone",
-  "gg",
-  "this map looks cool",
-  "anyone here?",
-  "nice game so far",
-  "testing chat, hi!",
-  "how do I get more points?",
-  "is anyone else seeing lag?",
-  "good luck all",
-  "that was fun",
-  "what's the goal here?",
-  "love the art style",
-];
-const CHAT_MESSAGES = process.env.CHAT_MESSAGES
-  ? process.env.CHAT_MESSAGES.split("|").map((s) => s.trim()).filter(Boolean)
-  : DEFAULT_CHAT_MESSAGES;
-
-// "feedback" (default): each bot looks at the game and Claude writes a short,
-// specific feedback message for it to post in chat. Needs ANTHROPIC_API_KEY;
-// without one the bots fall back to the generic preset lines above.
-// "preset": only ever post the generic lines.
-const CHAT_MODE =
-  (process.env.CHAT_MODE || "feedback").toLowerCase() === "preset" ? "preset" : "feedback";
-
 // How many regular screenshots (max) from each bot get sent to Claude.
 const MAX_SCREENSHOTS_PER_BOT_FOR_REPORT = 4;
-// Extra "right after sending chat" screenshots (max) per bot sent to Claude.
-const MAX_CHAT_SCREENSHOTS_PER_BOT_FOR_REPORT = 2;
 
 if (!GAME_URL) {
   console.error("Usage: node index.js <allout.game link>");
@@ -238,24 +205,10 @@ async function extractGameInfo(page) {
   };
 }
 
-// If a text field (e.g. the chat box) still has focus, release it so the
-// movement keys below move the character instead of typing "wasd" into chat.
-async function blurTextFocus(page) {
-  await page
-    .evaluate(() => {
-      const a = document.activeElement;
-      if (a && (a.tagName === "INPUT" || a.tagName === "TEXTAREA" || a.isContentEditable)) {
-        a.blur();
-      }
-    })
-    .catch(() => {});
-}
-
 // Light, harmless exploration so the screenshots capture more than a static
 // splash screen: move the mouse and hold a movement key briefly.
 async function nudgeAround(page) {
   try {
-    await blurTextFocus(page);
     const viewport = page.viewportSize() || { width: 1280, height: 800 };
     const x = Math.floor(Math.random() * viewport.width);
     const y = Math.floor(Math.random() * viewport.height);
@@ -275,239 +228,255 @@ async function nudgeAround(page) {
   }
 }
 
-// ---------- chat ----------
-// Finds a visible chat text field. This is heuristic - if allout.game's chat
-// uses something different, add its selector to this list.
-// Per the All Out wiki, the chat box shows "Press 'Enter' to start typing"
-// (desktop) or "Tap here to start typing" (mobile) with a "Send" button, so
-// those placeholders come first.
-const CHAT_INPUT_SELECTORS = [
-  'input[placeholder*="start typing" i]',
-  'textarea[placeholder*="start typing" i]',
-  'input[placeholder*="typing" i]',
-  'textarea[placeholder*="typing" i]',
-  'input[placeholder*="chat" i]',
-  'textarea[placeholder*="chat" i]',
-  'input[aria-label*="chat" i]',
-  'textarea[aria-label*="chat" i]',
-  '[contenteditable="true"][aria-label*="chat" i]',
-  // Deliberately NOT matching loose placeholders like "message" or "say", or
-  // bare contenteditable: those could be a friend/DM box or a name field, and
-  // the bot must never type into (or send to) real players' private channels.
-];
+async function observeGame(page, botDir, botLabel) {
+  await ensureDir(botDir);
+  const screenshots = [];
+  let reconnectCount = 0;
+  const totalMs = OBSERVE_MINUTES * 60 * 1000;
+  const intervalMs = SCREENSHOT_INTERVAL_SECONDS * 1000;
+  const shots = Math.max(1, Math.floor(totalMs / intervalMs));
 
-async function findChatInput(page) {
-  for (const selector of CHAT_INPUT_SELECTORS) {
-    try {
-      const el = page.locator(selector).first();
-      if (await el.isVisible({ timeout: 300 }).catch(() => false)) return el;
-    } catch {
-      // try next selector
+  for (let i = 0; i < shots; i++) {
+    // Skip the reconnect check on the first pass - the join click just
+    // happened and its button may still be on screen.
+    if (i > 0) {
+      const reconnected = await tryReconnectIfNeeded(page, botLabel);
+      if (reconnected) reconnectCount++;
     }
+    await nudgeAround(page);
+    const filePath = path.join(botDir, `shot-${String(i).padStart(3, "0")}.jpg`);
+    try {
+      await page.screenshot({ path: filePath, type: "jpeg", quality: 70 });
+      screenshots.push(filePath);
+      console.log(`[${botLabel}] Saved screenshot ${i + 1}/${shots}`);
+    } catch (err) {
+      console.warn(`[${botLabel}] Screenshot ${i + 1} failed: ${err.message}`);
+      if (page.isClosed()) {
+        console.error(`[${botLabel}] Page is closed - stopping early.`);
+        break;
+      }
+    }
+    // Split the wait with a nudge in between so activity looks continuous
+    // rather than one blip per interval.
+    const half = Math.floor(intervalMs / 2);
+    await sleep(half);
+    await nudgeAround(page);
+    await sleep(intervalMs - half);
   }
-  return null;
+
+  if (reconnectCount > 0) {
+    console.log(`[${botLabel}] Rejoined ${reconnectCount} time(s) during observation.`);
+  }
+
+  return { screenshots, reconnectCount };
 }
 
-// The chat button is an icon (speech bubble with three dots) in the top-right
-// toolbar. Opening it shows the chat log (top-left) and the typing box.
-// Icons have no text, so first try DOM attributes, then fall back to finding
-// the icon visually (see "Remembering what the chat button looks like").
-const CHAT_BUTTON_SELECTORS = [
-  'button[aria-label*="chat" i]',
-  '[role="button"][aria-label*="chat" i]',
-  'button[title*="chat" i]',
-  'img[alt*="chat" i]',
-];
+// Runs one bot end-to-end. Bots share one browser process but each gets its
+// own context (like a separate incognito window).
+async function runBot(browser, botIndex) {
+  const botLabel = `bot-${botIndex + 1}`;
+  const botDir = path.join(outDir, botLabel);
 
-async function clickChatButtonByDom(page) {
-  for (const selector of CHAT_BUTTON_SELECTORS) {
-    try {
-      const el = page.locator(selector).first();
-      if (!(await el.isVisible({ timeout: 300 }).catch(() => false))) continue;
-      const box = await el.boundingBox();
-      if (!box || box.y > 150) continue; // the toolbar runs along the top edge
-      await el.click({ timeout: 1500 });
-      return true;
-    } catch {
-      // try next selector
-    }
-  }
-  return false;
-}
+  console.log(`[${botLabel}] Joining: ${GAME_URL}`);
+  const context = await browser.newContext({ viewport: { width: 1280, height: 800 } });
+  const page = await context.newPage();
 
-// ---- Remembering what the chat button looks like ----
-// Toolbar button ORDER changes from game to game, so we don't rely on
-// position. Instead every image in ./assets whose name starts with
-// "chat-icon" is a reference picture of the button, and Claude is asked to
-// find that icon in the top strip of the screen. To support a game whose
-// chat button looks different, just drop another reference crop in ./assets
-// (e.g. assets/chat-icon-2.png).
-let referenceIcons = null;
-async function loadReferenceIcons() {
-  if (referenceIcons) return referenceIcons;
-  referenceIcons = [];
+  page.on("crash", () => {
+    console.error(`[${botLabel}] Page CRASHED at ${new Date().toISOString()}`);
+  });
+  page.on("close", () => {
+    console.warn(`[${botLabel}] Page closed at ${new Date().toISOString()}`);
+  });
+
   try {
-    const dir = new URL("./assets/", import.meta.url);
-    const files = (await fs.readdir(dir)).filter(
-      (f) => f.startsWith("chat-icon") && /\.(png|jpe?g|webp)$/i.test(f)
+    // "networkidle" never fires on pages with live connections; wait for
+    // basic load, then give assets time to render.
+    await page.goto(GAME_URL, { waitUntil: "load", timeout: 45000 });
+    await sleep(8000);
+
+    const info = await extractGameInfo(page);
+    console.log(`[${botLabel}] Extracted page info:`, info.title);
+
+    await tryClickPlay(page, botLabel);
+    await sleep(3000);
+
+    console.log(
+      `[${botLabel}] Observing for ~${OBSERVE_MINUTES} minute(s), screenshot every ${SCREENSHOT_INTERVAL_SECONDS}s...`
     );
-    for (const f of files.sort()) {
-      const data = await fs.readFile(new URL(f, dir));
-      const ext = f.split(".").pop().toLowerCase();
-      const media_type = ext === "png" ? "image/png" : ext === "webp" ? "image/webp" : "image/jpeg";
-      referenceIcons.push({ name: f, media_type, data: data.toString("base64") });
-    }
-  } catch {
-    // no assets folder - fall back to the text description only
+    const { screenshots, reconnectCount } = await observeGame(page, botDir, botLabel);
+
+    return {
+      botLabel,
+      info,
+      screenshotPaths: screenshots,
+      reconnectCount,
+    };
+  } catch (err) {
+    console.error(`[${botLabel}] Bot failed: ${err.message}`);
+    return {
+      botLabel,
+      info: { title: "", metaDescription: null, bodyTextSnippet: "" },
+      screenshotPaths: [],
+      reconnectCount: 0,
+      error: err.message,
+    };
+  } finally {
+    await context.close().catch(() => {});
   }
-  return referenceIcons;
 }
 
-// Once any bot finds the button, the others reuse its position (all bots
-// load the same game, so the toolbar is laid out identically).
-// You can also give the position yourself with CHAT_BUTTON_XY="x,y" (pixels
-// in the 1280x800 game window) - free, and needs no API key.
-function parseXY(v) {
-  const m = /^\s*(\d{1,4})\s*,\s*(\d{1,4})\s*$/.exec(v || "");
-  return m ? { x: Number(m[1]), y: Number(m[2]) } : null;
-}
-let chatButtonCache = parseXY(process.env.CHAT_BUTTON_XY);
+// ---------- report ----------
+async function buildReportWithClaude({ url, botResults }) {
+  if (!ANTHROPIC_API_KEY) {
+    const note =
+      "No ANTHROPIC_API_KEY set - skipping AI summary. " +
+      "Add your key to .env (or the ANTHROPIC_API_KEY secret) and re-run to " +
+      "generate the written report. Raw screenshots and page info have been " +
+      "saved for this run.";
+    console.log(note);
+    return note;
+  }
 
-// Asks Claude to find the reference chat icon in the top strip of the screen.
-// The guess is only accepted if it's inside that strip and not at the very
-// edges, so a bad guess can't hit the close X in the far corner.
-async function locateChatButtonWithClaude(page, botLabel) {
-  try {
-    const vp = page.viewportSize() || { width: 1280, height: 800 };
-    const STRIP_H = 140;
-    // Cropping to the top strip (anchored at y=0) keeps coordinates identical
-    // to page coordinates and gives Claude a much tighter, clearer image.
-    const shot = await page.screenshot({
-      type: "jpeg",
-      quality: 80,
-      clip: { x: 0, y: 0, width: vp.width, height: STRIP_H },
-    });
-    const refs = await loadReferenceIcons();
-    const content = [];
-    if (refs.length > 0) {
-      content.push({
-        type: "text",
-        text: `Reference picture(s) of the CHAT button (a speech bubble with three dots). Match by appearance:`,
+  const client = new Anthropic({ apiKey: ANTHROPIC_API_KEY });
+
+  const info = botResults[0].info;
+  const imageBlocks = [];
+  const perBotSections = [];
+
+  for (const { botLabel, screenshotPaths, reconnectCount } of botResults) {
+    const sampled = sampleEvenly(screenshotPaths, MAX_SCREENSHOTS_PER_BOT_FOR_REPORT);
+    const reconnectNote = reconnectCount > 0 ? `, rejoined ${reconnectCount}x after being disconnected` : "";
+
+    perBotSections.push(
+      `${botLabel}: ${sampled.length} screenshots attached${reconnectNote}`
+    );
+
+    for (const p of sampled) {
+      const data = await fs.readFile(p);
+      imageBlocks.push({ type: "text", text: `[${botLabel} screenshot]` });
+      imageBlocks.push({
+        type: "image",
+        source: { type: "base64", media_type: "image/jpeg", data: data.toString("base64") },
       });
-      for (const r of refs) {
-        content.push({ type: "image", source: { type: "base64", media_type: r.media_type, data: r.data } });
-      }
     }
-    content.push({
-      type: "text",
-      text:
-        `Below is the top strip of a game screen, ${vp.width}x${STRIP_H} pixels. It usually has a row of square icon buttons ` +
-        "(e.g. friends, record, microphone, trophy, chat bubble, settings gear, move arrows, a white X close button) " +
-        "in an order that differs per game. Find the button that looks like the reference chat icon and give its pixel center. " +
-        "Never return the X, gear, arrows, trophy or microphone.",
-    });
-    content.push({ type: "image", source: { type: "base64", media_type: "image/jpeg", data: shot.toString("base64") } });
-
-    const response = await getClient().messages.create({
-      model: MODEL,
-      max_tokens: 60,
-      system:
-        "You locate UI buttons in game screenshots. Reply with ONLY a JSON object like {\"x\":123,\"y\":45} " +
-        "giving pixel coordinates in the strip image, or {\"x\":null,\"y\":null} if the chat button isn't visible.",
-      messages: [{ role: "user", content }],
-    });
-    const text = response.content.filter((b) => b.type === "text").map((b) => b.text).join(" ");
-    const match = text.match(/\{[^}]*\}/);
-    if (!match) return null;
-    const { x, y } = JSON.parse(match[0]);
-    if (typeof x !== "number" || typeof y !== "number") return null;
-    const safe = y > 5 && y < STRIP_H - 5 && x > 20 && x < vp.width - 100;
-    if (!safe) {
-      console.warn(`[${botLabel}] Ignoring unsafe chat-button guess at (${x}, ${y}).`);
-      return null;
-    }
-    return { x, y };
-  } catch (err) {
-    console.warn(`[${botLabel}] Couldn't locate chat button: ${String(err.message).split("\n")[0]}`);
-    return null;
   }
+
+  const multiBot = botResults.length > 1;
+
+  const sections = [
+    "Original concept - your best understanding of what the game is trying to be",
+    "What's working - genuine strengths visible in the screenshots/description",
+    `Possible bugs or issues - anything that looks broken, stuck, unclear, or inconsistent across the screenshots (e.g. UI overlap, nothing changing over time when it should, error states, empty/blank screens). Pay close attention to any bot noted below as having rejoined after a disconnect - that means the session got kicked and had to rejoin mid-observation, which is worth flagging explicitly even if the rest of the screenshots look fine, since it likely affects real players too (e.g. a guest/anonymous session timeout).`,
+  ];
+  if (multiBot) {
+    sections.push(
+      "Multiplayer observations - screenshots are labeled by bot; note any differences between bots (e.g. one stuck while others progress, players not seeing each other, desync, lobby/matchmaking issues)"
+    );
+  }
+  sections.push("Improvement suggestions - concrete, actionable ideas");
+
+  const systemPrompt = `You are an experienced game QA playtester and design reviewer. You are given a game's title/description text plus timelapse screenshots taken while ${
+    multiBot ? `${botResults.length} independent bots` : "a bot"
+  } idled/explored in the game for a few minutes${
+    multiBot ? ", each as a separate simulated player joining at the same time" : ""
+  }.
+Write a concise, useful report for the developer covering:
+
+${sections.map((s, i) => `${i + 1}. ${s}`).join("\n")}
+
+Be honest and specific. If the screenshots barely change, say so plainly - that itself may be a bug (e.g. the game failing to load or respond) rather than assume it's fine. Format the report in clean markdown with headers.`;
+
+  const userText = `Game URL: ${url}
+Page title: ${info.title || "(none found)"}
+Meta description: ${info.metaDescription || "(none found)"}
+
+Visible page text (truncated):
+${info.bodyTextSnippet || "(none captured)"}
+
+${botResults.length} bot(s) observed this game in parallel, taking a screenshot roughly every
+${SCREENSHOT_INTERVAL_SECONDS}s over ~${OBSERVE_MINUTES} minutes (screenshots below are sampled evenly across the run):
+${perBotSections.join("\n")}
+
+Screenshots below are labeled by which bot took them, in order.`;
+
+  const response = await client.messages.create({
+    model: MODEL,
+    max_tokens: 4000,
+    system: systemPrompt,
+    messages: [
+      {
+        role: "user",
+        content: [{ type: "text", text: userText }, ...imageBlocks],
+      },
+    ],
+  });
+
+  return response.content
+    .filter((block) => block.type === "text")
+    .map((block) => block.text)
+    .join("\n");
 }
 
-// Tries once to open the chat panel via its toolbar button. Returns
-// { clicked, point } - point is set when the button was found visually.
-async function openChatPanel(page, botLabel) {
-  if (await clickChatButtonByDom(page)) {
-    console.log(`[${botLabel}] Clicked chat button (found via page attributes).`);
-    await sleep(800);
-    return { clicked: true, point: null };
-  }
-  let point = chatButtonCache;
-  let source = "remembered position";
-  if (!point) {
-    if (!ANTHROPIC_API_KEY) return { clicked: false, point: null };
-    point = await locateChatButtonWithClaude(page, botLabel);
-    source = "located by matching the reference icon";
-  }
-  if (!point) return { clicked: false, point: null };
-  await page.mouse.click(point.x, point.y);
-  console.log(`[${botLabel}] Clicked chat button at (${Math.round(point.x)}, ${Math.round(point.y)}) (${source}).`);
-  await sleep(800);
-  return { clicked: true, point };
-}
+async function main() {
+  console.log(`Starting ${BOT_COUNT} bot(s) against: ${GAME_URL}`);
+  await ensureDir(outDir);
 
-// Types one message into the chat and presses Enter. If no chat box is
-// visible, presses Enter once to open chat (a common game convention) and
-// looks again. Never types blindly: if no text field is found, nothing is typed.
-async function sendChat(page, message, chat, botLabel) {
+  const browser = await chromium.launch(
+    boolEnv("SOFTWARE_GL", false)
+      ? { args: ["--use-angle=swiftshader", "--ignore-gpu-blocklist"] }
+      : {}
+  );
+  let botResults;
   try {
-    let input = await findChatInput(page);
-    // The button toggles the panel, so only ever click it ONCE per bot -
-    // a second click could close the panel we just opened.
-    if (!input && !chat.panelClickTried) {
-      const opened = await openChatPanel(page, botLabel);
-      if (opened.clicked) {
-        chat.panelClickTried = true; // a failed locate (e.g. game still loading) can retry next round
-        input = await findChatInput(page);
-        // Only remember the position once it demonstrably opened the chat box.
-        if (input && opened.point) chatButtonCache = opened.point;
-      }
-    }
-    let triedOpening = false;
-    if (!input) {
-      triedOpening = true;
-      await page.keyboard.press("Enter").catch(() => {});
-      await sleep(500);
-      input = await findChatInput(page);
-    }
-    if (!input) {
-      // Enter may have opened a canvas-drawn chat we can't see/type into;
-      // press it again so we don't leave an invisible chat eating keys.
-      if (triedOpening) await page.keyboard.press("Enter").catch(() => {});
-      return { sent: false, reason: "no chat input found" };
-    }
-    await input.click({ timeout: 1500 });
-    await input.fill(message, { timeout: 1500 });
-    await page.keyboard.press("Enter");
-    await sleep(300);
-    // If Enter didn't submit (text still in the box), click the chat's
-    // "Send" button. EXACT match only - a loose text match could hit other
-    // buttons (like friend requests), which we never want to click.
-    const leftover = await input.inputValue().catch(() => "");
-    if (leftover && leftover.includes(message.slice(0, 20))) {
-      const sendBtn = page.getByRole("button", { name: "Send", exact: true }).first();
-      if (await sendBtn.isVisible({ timeout: 500 }).catch(() => false)) {
-        await sendBtn.click({ timeout: 1500 }).catch(() => {});
-      } else {
-        const sendText = page.locator('text="Send"').first();
-        if (await sendText.isVisible({ timeout: 500 }).catch(() => false)) {
-          await sendText.click({ timeout: 1500 }).catch(() => {});
-        }
-      }
-    }
-    return { sent: true };
-  } catch (err) {
-    return { sent: false, reason: err.message.split("\n")[0] };
+    botResults = await Promise.all(
+      Array.from({ length: BOT_COUNT }, (_, i) => runBot(browser, i))
+    );
+  } finally {
+    await browser.close();
   }
+
+  const failedBots = botResults.filter((r) => r.error);
+  if (failedBots.length > 0) {
+    console.warn(
+      `${failedBots.length}/${BOT_COUNT} bot(s) failed: ${failedBots
+        .map((r) => `${r.botLabel} (${r.error})`)
+        .join(", ")}`
+    );
+  }
+  const usableBots = botResults.filter((r) => r.screenshotPaths.length > 0);
+  if (usableBots.length === 0) {
+    throw new Error("No bots produced any screenshots - nothing to report.");
+  }
+
+  console.log("Generating report...");
+  let report;
+  try {
+    report = await buildReportWithClaude({ url: GAME_URL, botResults: usableBots });
+  } catch (err) {
+    console.error("Report generation failed:", err);
+    report = `**AI report failed:** ${err.message}\n\nScreenshots were still saved for this run.`;
+  }
+
+  const info = usableBots[0].info;
+  const failedNote =
+    failedBots.length > 0
+      ? `\n**Note:** ${failedBots.length}/${BOT_COUNT} bot(s) failed to produce useful data and were excluded from the report below (see logs for details).\n`
+      : "";
+  const totalReconnects = usableBots.reduce((sum, b) => sum + (b.reconnectCount || 0), 0);
+  const reconnectNote =
+    totalReconnects > 0
+      ? `\n**Note:** Bots were disconnected and had to rejoin ${totalReconnects} time(s) total across the observation window - see the report below for details.\n`
+      : "";
+  const reportPath = path.join(outDir, "report.md");
+  await fs.writeFile(
+    reportPath,
+    `# Playtest report\n\n**Game:** ${info.title || GAME_URL}\n**URL:** ${GAME_URL}\n**Run:** ${runId}\n**Bots:** ${BOT_COUNT}\n${failedNote}${reconnectNote}\n---\n\n${report}\n`
+  );
+
+  console.log(`\nDone. Report saved to: ${reportPath}`);
 }
 
-funct
+main().catch((err) => {
+  console.error("Bot run failed:", err);
+  process.exit(1);
+});
